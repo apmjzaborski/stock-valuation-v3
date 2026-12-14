@@ -55,6 +55,22 @@ def latest_two_values(series: pd.Series) -> Tuple[float, float]:
     return safe_float(clean.iloc[0]), safe_float(clean.iloc[1])
 
 
+def normalize_label(label: str) -> str:
+    return str(label).lower().strip().replace("_", " ")
+
+
+def find_series_by_keywords(df: pd.DataFrame, keyword_groups: List[List[str]]):
+    if df is None or df.empty:
+        return None
+
+    for idx in df.index:
+        label = normalize_label(idx)
+        for group in keyword_groups:
+            if all(word in label for word in group):
+                return df.loc[idx]
+    return None
+
+
 # =========================
 # Bilingual text layer
 # =========================
@@ -66,8 +82,6 @@ TEXT = {
         "input_label": "Wpisz ticker albo nazwę spółki",
         "button": "Policz wycenę",
         "sidebar_title": "Ustawienia modelu",
-        "lang_label": "Język interfejsu",
-        "lang_options": ["Polski", "English", "PL + EN"],
         "manual_title": "Ręczne założenia",
         "auto_mode": "Użyj automatycznych założeń modelu",
         "price": "Cena",
@@ -96,9 +110,6 @@ TEXT = {
         "good_quality": "dobra jakość",
         "medium_quality": "średnia jakość",
         "low_quality": "niska jakość",
-        "a_conf": "A",
-        "b_conf": "B",
-        "c_conf": "C",
         "buy_expl": "Model sugeruje, że cena jest wyraźnie niższa od wartości godziwej i biznes wygląda jakościowo dobrze.",
         "maybe_expl": "Model pokazuje pewien potencjał, ale potrzeba dodatkowego sprawdzenia ryzyk i jakości danych.",
         "no_expl": "Model nie pokazuje wystarczającego marginesu bezpieczeństwa lub jakość danych / biznesu jest zbyt słaba.",
@@ -113,7 +124,8 @@ TEXT = {
             "Sprawdź koncentrację klientów i główne ryzyka regulacyjne / technologiczne."
         ],
         "impossible_99": "Nie da się uzyskać 99% pewności. Najbliżej temu podejdziesz, jeśli oprócz wyceny sprawdzisz wyniki, guidance, przewagi konkurencyjne, zadłużenie, rozwodnienie i ryzyka branżowe.",
-        "error_hint": "Spróbuj wpisać ticker, np. NVDA, MSFT, META, GOOGL, AMZN."
+        "error_hint": "Spróbuj wpisać ticker, np. NVDA, MSFT, META, GOOGL, AMZN, CRDO.",
+        "revenue_error": "Nie udało się pobrać przychodów dla tej spółki z yfinance. Aplikacja działa, ale źródło danych dla tego waloru jest niekompletne lub ma inny układ pól.",
     },
     "en": {
         "title": "US Stock Valuation — V3",
@@ -121,8 +133,6 @@ TEXT = {
         "input_label": "Enter ticker or company name",
         "button": "Run valuation",
         "sidebar_title": "Model settings",
-        "lang_label": "Interface language",
-        "lang_options": ["Polski", "English", "PL + EN"],
         "manual_title": "Manual assumptions",
         "auto_mode": "Use automatic model assumptions",
         "price": "Price",
@@ -151,9 +161,6 @@ TEXT = {
         "good_quality": "good quality",
         "medium_quality": "average quality",
         "low_quality": "low quality",
-        "a_conf": "A",
-        "b_conf": "B",
-        "c_conf": "C",
         "buy_expl": "The model suggests the current price is clearly below fair value and the business quality looks solid.",
         "maybe_expl": "The model shows some upside, but the risks and data quality need more verification.",
         "no_expl": "The model does not show enough margin of safety, or the business / data quality is too weak.",
@@ -168,7 +175,8 @@ TEXT = {
             "Check customer concentration and the main regulatory / technology risks."
         ],
         "impossible_99": "You cannot get 99% certainty in stocks. The closest you can get is combining valuation with checks on results, guidance, competitive advantages, debt, dilution, and industry risks.",
-        "error_hint": "Try entering a ticker, for example NVDA, MSFT, META, GOOGL, AMZN."
+        "error_hint": "Try entering a ticker, for example NVDA, MSFT, META, GOOGL, AMZN, CRDO.",
+        "revenue_error": "Could not retrieve revenue for this company from yfinance. The app is working, but the data source for this stock is incomplete or uses a different field layout.",
     }
 }
 
@@ -218,25 +226,25 @@ class CompanyMetrics:
 # =========================
 
 def try_name_to_ticker(user_input: str) -> Tuple[str, str]:
-    cleaned = user_input.strip()
+    cleaned = user_input.strip().upper()
 
     t = yf.Ticker(cleaned)
     try:
         info = t.info
-        price = pick_first_available(info, ["currentPrice", "regularMarketPrice"])
+        price = pick_first_available(info, ["currentPrice", "regularMarketPrice", "previousClose"])
         if price is not None and not pd.isna(price):
-            return cleaned.upper(), info.get("longName", cleaned.upper())
+            return cleaned, info.get("longName", cleaned)
     except Exception:
         pass
 
     try:
-        search = yf.Search(query=cleaned, max_results=10)
+        search = yf.Search(query=user_input.strip(), max_results=10)
         quotes = getattr(search, "quotes", []) or []
         for q in quotes:
             symbol = q.get("symbol")
             exchange = q.get("exchange")
             quote_type = q.get("quoteType")
-            if symbol and exchange in {"NMS", "NYQ", "ASE", "PCX", "BTS"} and quote_type == "EQUITY":
+            if symbol and exchange in {"NMS", "NYQ", "ASE", "PCX", "BTS", "NCM"} and quote_type == "EQUITY":
                 company_name = q.get("shortname") or q.get("longname") or symbol
                 return symbol.upper(), company_name
         if quotes:
@@ -248,17 +256,32 @@ def try_name_to_ticker(user_input: str) -> Tuple[str, str]:
     except Exception:
         pass
 
-    raise ValueError("Ticker lookup failed")
+    return cleaned, cleaned
 
 
 def get_company_metrics(user_input: str) -> CompanyMetrics:
     ticker, fallback_name = try_name_to_ticker(user_input)
     tk = yf.Ticker(ticker)
 
-    info = tk.info
-    financials = tk.financials
-    cashflow = tk.cashflow
-    balance = tk.balance_sheet
+    try:
+        info = tk.info or {}
+    except Exception:
+        info = {}
+
+    try:
+        financials = tk.financials
+    except Exception:
+        financials = pd.DataFrame()
+
+    try:
+        cashflow = tk.cashflow
+    except Exception:
+        cashflow = pd.DataFrame()
+
+    try:
+        balance = tk.balance_sheet
+    except Exception:
+        balance = pd.DataFrame()
 
     missing_points = 0
 
@@ -267,7 +290,7 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
     industry = info.get("industry", "n/d")
     currency = info.get("currency", "USD")
 
-    price = safe_float(pick_first_available(info, ["currentPrice", "regularMarketPrice"]))
+    price = safe_float(pick_first_available(info, ["currentPrice", "regularMarketPrice", "previousClose"]))
     market_cap = safe_float(info.get("marketCap"))
     enterprise_value = safe_float(info.get("enterpriseValue"))
     shares_outstanding = safe_float(info.get("sharesOutstanding"))
@@ -290,23 +313,32 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
     debt = np.nan
 
     if financials is not None and not financials.empty:
-        revenue_series = None
-        op_income_series = None
-        net_income_series = None
+        revenue_series = find_series_by_keywords(financials, [
+            ["total", "revenue"],
+            ["revenue"],
+            ["operating", "revenue"],
+            ["net", "sales"],
+            ["sales"],
+        ])
 
-        for idx in financials.index:
-            label = str(idx).lower()
-            if label in {"total revenue", "revenue"}:
-                revenue_series = financials.loc[idx]
-            if label in {"operating income", "ebit"}:
-                op_income_series = financials.loc[idx]
-            if label in {"net income", "net income common stockholders", "net income from continuing operation net minority interest"}:
-                net_income_series = financials.loc[idx]
+        op_income_series = find_series_by_keywords(financials, [
+            ["operating", "income"],
+            ["ebit"],
+        ])
+
+        net_income_series = find_series_by_keywords(financials, [
+            ["net", "income"],
+            ["net", "income", "common"],
+            ["net", "income", "continuing"],
+        ])
 
         if revenue_series is not None:
             revenue_ttm, revenue_prev = latest_two_values(revenue_series)
         else:
-            missing_points += 1
+            revenue_ttm = safe_float(info.get("totalRevenue"))
+            revenue_prev = np.nan
+            if pd.isna(revenue_ttm):
+                missing_points += 1
 
         if op_income_series is not None:
             operating_income_ttm, _ = latest_two_values(op_income_series)
@@ -316,27 +348,29 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
         if net_income_series is not None:
             net_income_ttm, _ = latest_two_values(net_income_series)
         else:
-            missing_points += 1
+            net_income_ttm = safe_float(info.get("netIncomeToCommon"))
+            if pd.isna(net_income_ttm):
+                missing_points += 1
     else:
-        missing_points += 3
+        revenue_ttm = safe_float(info.get("totalRevenue"))
+        net_income_ttm = safe_float(info.get("netIncomeToCommon"))
+        missing_points += 2
 
     if cashflow is not None and not cashflow.empty:
-        ocf_series = None
-        capex_series = None
-        fcf_series = None
-
-        for idx in cashflow.index:
-            label = str(idx).lower()
-            if label in {
-                "operating cash flow",
-                "cash flow from continuing operating activities",
-                "total cash from operating activities",
-            }:
-                ocf_series = cashflow.loc[idx]
-            if label in {"capital expenditure", "capital expenditures"}:
-                capex_series = cashflow.loc[idx]
-            if label == "free cash flow":
-                fcf_series = cashflow.loc[idx]
+        fcf_series = find_series_by_keywords(cashflow, [
+            ["free", "cash", "flow"],
+        ])
+        ocf_series = find_series_by_keywords(cashflow, [
+            ["operating", "cash", "flow"],
+            ["cash", "flow", "operating"],
+            ["total", "cash", "operating"],
+            ["continuing", "operating", "activities"],
+        ])
+        capex_series = find_series_by_keywords(cashflow, [
+            ["capital", "expenditure"],
+            ["capital", "expenditures"],
+            ["capex"],
+        ])
 
         if fcf_series is not None:
             free_cash_flow_ttm, _ = latest_two_values(fcf_series)
@@ -348,40 +382,47 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
             else:
                 missing_points += 1
         else:
-            missing_points += 1
+            free_cash_flow_ttm = safe_float(info.get("freeCashflow"))
+            if pd.isna(free_cash_flow_ttm):
+                missing_points += 1
     else:
-        missing_points += 1
+        free_cash_flow_ttm = safe_float(info.get("freeCashflow"))
+        if pd.isna(free_cash_flow_ttm):
+            missing_points += 1
 
     if balance is not None and not balance.empty:
-        cash_series = None
-        debt_series = None
+        cash_series = find_series_by_keywords(balance, [
+            ["cash", "cash", "equivalents"],
+            ["cash", "equivalents"],
+            ["cash"],
+        ])
 
-        for idx in balance.index:
-            label = str(idx).lower()
-            if label in {
-                "cash and cash equivalents",
-                "cash cash equivalents and short term investments",
-                "cash equivalents",
-            }:
-                cash_series = balance.loc[idx]
-
-            if label in {"total debt", "long term debt", "current debt"}:
-                if debt_series is None:
-                    debt_series = balance.loc[idx]
-                else:
-                    debt_series = debt_series.add(balance.loc[idx], fill_value=0)
+        debt_series = find_series_by_keywords(balance, [
+            ["total", "debt"],
+            ["long", "term", "debt"],
+            ["current", "debt"],
+        ])
 
         if cash_series is not None:
             cash, _ = latest_two_values(cash_series)
         else:
-            missing_points += 1
+            cash = safe_float(info.get("totalCash"))
+            if pd.isna(cash):
+                missing_points += 1
 
         if debt_series is not None:
             debt, _ = latest_two_values(debt_series)
         else:
-            missing_points += 1
+            debt = safe_float(info.get("totalDebt"))
+            if pd.isna(debt):
+                missing_points += 1
     else:
-        missing_points += 2
+        cash = safe_float(info.get("totalCash"))
+        debt = safe_float(info.get("totalDebt"))
+        if pd.isna(cash):
+            missing_points += 1
+        if pd.isna(debt):
+            missing_points += 1
 
     net_debt = debt - cash if not pd.isna(debt) and not pd.isna(cash) else np.nan
     revenue_growth = (
@@ -497,7 +538,7 @@ def estimate_target_fcf_margin(current_fcf_margin: float, current_op_margin: flo
 def run_dcf_given_assumptions(metrics: CompanyMetrics, growth_path: List[float], starting_margin: float,
                               target_fcf_margin: float, wacc: float, terminal_growth: float) -> Dict:
     if pd.isna(metrics.revenue_ttm) or metrics.revenue_ttm <= 0:
-        raise ValueError("Missing revenue")
+        raise ValueError("Revenue not available")
     if pd.isna(metrics.shares_outstanding) or metrics.shares_outstanding <= 0:
         raise ValueError("Missing shares")
     if wacc <= terminal_growth:
@@ -913,8 +954,8 @@ def build_final_view(metrics: CompanyMetrics, mode: str, manual: Dict) -> Dict:
     dcf_weighted = sum(v["fair_value_per_share"] * v["weight"] for v in scenarios.values())
     fair_value = dcf_weight * dcf_weighted + multiple_weight * multiple["fair_value_per_share"]
 
-    discount = (fair_value - metrics.price) / fair_value
-    upside = (fair_value / metrics.price) - 1
+    discount = (fair_value - metrics.price) / fair_value if fair_value != 0 else np.nan
+    upside = (fair_value / metrics.price) - 1 if metrics.price not in [0, np.nan] and not pd.isna(metrics.price) else np.nan
     label = valuation_label(discount, mode)
     quality_score = business_quality_score(metrics)
     quality_text = quality_label(quality_score, mode)
@@ -948,7 +989,7 @@ mode = "pl" if lang_choice == "Polski" else "en" if lang_choice == "English" els
 st.title(tr(mode, "title"))
 st.caption(tr(mode, "caption"))
 
-query = st.text_input(tr(mode, "input_label"), value="NVIDIA")
+query = st.text_input(tr(mode, "input_label"), value="NVDA")
 
 with st.sidebar:
     st.subheader(tr(mode, "sidebar_title"))
@@ -1009,10 +1050,32 @@ manual = {
 if st.button(tr(mode, "button"), type="primary"):
     try:
         metrics = get_company_metrics(query)
-        result = build_final_view(metrics, "pl" if mode == "bi" else mode, manual)
+
+        active_mode = "pl" if mode == "bi" else mode
+
+        if pd.isna(metrics.price) or metrics.price <= 0:
+            st.error("Nie udało się pobrać ceny akcji / Could not retrieve stock price.")
+            st.stop()
+
+        if pd.isna(metrics.shares_outstanding) or metrics.shares_outstanding <= 0:
+            st.error("Brak liczby akcji w danych / Missing shares outstanding in data.")
+            st.stop()
+
+        if pd.isna(metrics.revenue_ttm) or metrics.revenue_ttm <= 0:
+            st.error(tr(active_mode, "revenue_error"))
+            st.caption(tr(active_mode, "error_hint"))
+            st.stop()
+
+        if pd.isna(metrics.free_cash_flow_ttm) or metrics.free_cash_flow_ttm <= 0:
+            st.warning(
+                "Brak dodatniego FCF w danych. Wycena końcowa może być ograniczona lub mniej wiarygodna. / "
+                "Positive FCF not available. Final valuation may be limited or less reliable."
+            )
+
+        result = build_final_view(metrics, active_mode, manual)
         commentary = build_commentary(metrics, result, mode if mode != "bi" else "bi")
         decision_title, decision_expl = simple_decision(
-            result["label"], result["quality_score"], result["confidence"], "pl" if mode == "bi" else mode
+            result["label"], result["quality_score"], result["confidence"], active_mode
         )
 
         c1, c2, c3, c4 = st.columns(4)
