@@ -9,10 +9,6 @@ from typing import Dict, List, Tuple
 st.set_page_config(page_title="USA Stock Valuation V3", layout="wide")
 
 
-# =========================
-# Helpers
-# =========================
-
 def clamp(value, low, high):
     return max(low, min(high, value))
 
@@ -71,9 +67,43 @@ def find_series_by_keywords(df: pd.DataFrame, keyword_groups: List[List[str]]):
     return None
 
 
-# =========================
-# Bilingual text layer
-# =========================
+def get_price_from_ticker(tk) -> float:
+    try:
+        fast_info = getattr(tk, "fast_info", None)
+        if fast_info:
+            for key in ["lastPrice", "last_price", "regularMarketPrice", "regular_market_price", "previousClose"]:
+                try:
+                    value = fast_info.get(key) if hasattr(fast_info, "get") else fast_info[key]
+                    value = safe_float(value)
+                    if not pd.isna(value) and value > 0:
+                        return value
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    try:
+        info = tk.info or {}
+        for key in ["currentPrice", "regularMarketPrice", "previousClose", "open"]:
+            value = safe_float(info.get(key))
+            if not pd.isna(value) and value > 0:
+                return value
+    except Exception:
+        pass
+
+    try:
+        hist = tk.history(period="5d", auto_adjust=False)
+        if hist is not None and not hist.empty and "Close" in hist.columns:
+            close_series = hist["Close"].dropna()
+            if len(close_series) > 0:
+                value = safe_float(close_series.iloc[-1])
+                if not pd.isna(value) and value > 0:
+                    return value
+    except Exception:
+        pass
+
+    return np.nan
+
 
 TEXT = {
     "pl": {
@@ -189,10 +219,6 @@ def tr(mode: str, key: str):
     return f"{TEXT['pl'][key]}\n\n{TEXT['en'][key]}"
 
 
-# =========================
-# Data model
-# =========================
-
 @dataclass
 class CompanyMetrics:
     ticker: str
@@ -221,40 +247,17 @@ class CompanyMetrics:
     missing_points: int
 
 
-# =========================
-# Data extraction
-# =========================
-
 def try_name_to_ticker(user_input: str) -> Tuple[str, str]:
     cleaned = user_input.strip().upper()
+    tk = yf.Ticker(cleaned)
 
-    t = yf.Ticker(cleaned)
-    try:
-        info = t.info
-        price = pick_first_available(info, ["currentPrice", "regularMarketPrice", "previousClose"])
-        if price is not None and not pd.isna(price):
+    price = get_price_from_ticker(tk)
+    if not pd.isna(price):
+        try:
+            info = tk.info or {}
             return cleaned, info.get("longName", cleaned)
-    except Exception:
-        pass
-
-    try:
-        search = yf.Search(query=user_input.strip(), max_results=10)
-        quotes = getattr(search, "quotes", []) or []
-        for q in quotes:
-            symbol = q.get("symbol")
-            exchange = q.get("exchange")
-            quote_type = q.get("quoteType")
-            if symbol and exchange in {"NMS", "NYQ", "ASE", "PCX", "BTS", "NCM"} and quote_type == "EQUITY":
-                company_name = q.get("shortname") or q.get("longname") or symbol
-                return symbol.upper(), company_name
-        if quotes:
-            q = quotes[0]
-            symbol = q.get("symbol")
-            if symbol:
-                company_name = q.get("shortname") or q.get("longname") or symbol
-                return symbol.upper(), company_name
-    except Exception:
-        pass
+        except Exception:
+            return cleaned, cleaned
 
     return cleaned, cleaned
 
@@ -290,7 +293,7 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
     industry = info.get("industry", "n/d")
     currency = info.get("currency", "USD")
 
-    price = safe_float(pick_first_available(info, ["currentPrice", "regularMarketPrice", "previousClose"]))
+    price = get_price_from_ticker(tk)
     market_cap = safe_float(info.get("marketCap"))
     enterprise_value = safe_float(info.get("enterpriseValue"))
     shares_outstanding = safe_float(info.get("sharesOutstanding"))
@@ -357,9 +360,7 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
         missing_points += 2
 
     if cashflow is not None and not cashflow.empty:
-        fcf_series = find_series_by_keywords(cashflow, [
-            ["free", "cash", "flow"],
-        ])
+        fcf_series = find_series_by_keywords(cashflow, [["free", "cash", "flow"]])
         ocf_series = find_series_by_keywords(cashflow, [
             ["operating", "cash", "flow"],
             ["cash", "flow", "operating"],
@@ -474,10 +475,6 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
     )
 
 
-# =========================
-# Model defaults
-# =========================
-
 def estimate_wacc(beta: float, sector: str) -> float:
     rf = 0.043
     erp = 0.055
@@ -530,10 +527,6 @@ def estimate_target_fcf_margin(current_fcf_margin: float, current_op_margin: flo
 
     return clamp(target, 0.08, 0.32)
 
-
-# =========================
-# Scenario engine
-# =========================
 
 def run_dcf_given_assumptions(metrics: CompanyMetrics, growth_path: List[float], starting_margin: float,
                               target_fcf_margin: float, wacc: float, terminal_growth: float) -> Dict:
@@ -696,19 +689,14 @@ def reverse_dcf_implied_growth(metrics: CompanyMetrics, base_scenario: Dict):
 
             if f_low * f_mid <= 0:
                 high = mid
-                f_high = f_mid
             else:
                 low = mid
-                f_low = f_mid
+                f_low = f(mid)
 
         return (low + high) / 2
     except Exception:
         return np.nan
 
-
-# =========================
-# Scoring
-# =========================
 
 def valuation_label(discount: float, mode: str) -> str:
     labels = TEXT["pl"] if mode == "pl" else TEXT["en"] if mode == "en" else TEXT["pl"]
@@ -776,23 +764,13 @@ def quality_label(score: float, mode: str) -> str:
 
 
 def simple_decision(label: str, quality_score: float, confidence: str, mode: str):
-    if mode == "pl":
-        txt = TEXT["pl"]
-    elif mode == "en":
-        txt = TEXT["en"]
-    else:
-        txt = TEXT["pl"]
-
+    txt = TEXT["pl"] if mode == "pl" else TEXT["en"]
     if ("niedowartościowana" in label or "undervalued" in label) and quality_score >= 60 and confidence in ["A", "B"]:
         return txt["should_consider_yes"], txt["buy_expl"]
-    if quality_score >= 45 and confidence in ["A", "B", "C"]:
+    if quality_score >= 45:
         return txt["should_consider_maybe"], txt["maybe_expl"]
     return txt["should_consider_no"], txt["no_expl"]
 
-
-# =========================
-# Commentary
-# =========================
 
 def build_commentary(metrics: CompanyMetrics, result: Dict, mode: str) -> str:
     fair_value_txt = format_money(result["fair_value"], "$")
@@ -802,7 +780,7 @@ def build_commentary(metrics: CompanyMetrics, result: Dict, mode: str) -> str:
     op_margin_txt = format_pct(metrics.op_margin)
     fcf_margin_txt = format_pct(metrics.fcf_margin)
     implied_txt = format_pct(result["reverse_dcf_implied_growth"])
-    decision_title, decision_expl = simple_decision(result["label"], result["quality_score"], result["confidence"], mode)
+    decision_title, decision_expl = simple_decision(result["label"], result["quality_score"], result["confidence"], "pl")
 
     if mode == "pl":
         lines = [
@@ -833,27 +811,11 @@ def build_commentary(metrics: CompanyMetrics, result: Dict, mode: str) -> str:
             f"**{metrics.company_name} ({metrics.ticker})** is rated **{result['label']}**.",
             f"Our fair value estimate is about **{fair_value_txt}** per share versus a market price of **{price_txt}**.",
             f"That implies about **{upside_txt}** upside/downside versus the current price.",
-            f"We rate business quality at **{result['quality_score']}/100** ({result['quality_label']}).",
-            f"Data confidence: **{result['confidence']}**.",
-            "",
-            "Key numbers:",
-            f"- revenue growth: **{growth_txt}**",
-            f"- operating margin: **{op_margin_txt}**",
-            f"- FCF margin: **{fcf_margin_txt}**",
-            f"- reverse DCF: the market implies about **{implied_txt}** average annual FCF growth for 5 years",
-            "",
-            TEXT["en"]["impossible_99"],
         ]
         return "\n".join(lines)
 
-    pl_text = build_commentary(metrics, result, "pl")
-    en_text = build_commentary(metrics, result, "en")
-    return pl_text + "\n\n" + en_text
+    return build_commentary(metrics, result, "pl") + "\n\n" + build_commentary(metrics, result, "en")
 
-
-# =========================
-# Sensitivity
-# =========================
 
 def build_sensitivity_table(metrics: CompanyMetrics, base_scenario: Dict):
     wacc_values = [base_scenario["wacc"] - 0.01, base_scenario["wacc"], base_scenario["wacc"] + 0.01]
@@ -885,10 +847,6 @@ def build_sensitivity_table(metrics: CompanyMetrics, base_scenario: Dict):
     cols = ["Terminal growth"] + [c for c in df.columns if c != "Terminal growth"]
     return df[cols]
 
-
-# =========================
-# Final view
-# =========================
 
 def build_final_view(metrics: CompanyMetrics, mode: str, manual: Dict) -> Dict:
     default_scenarios = build_default_scenarios(metrics)
@@ -950,7 +908,6 @@ def build_final_view(metrics: CompanyMetrics, mode: str, manual: Dict) -> Dict:
         scenarios[name]["weight"] = params["weight"]
 
     multiple = multiple_valuation(metrics, manual_pfcf=manual_pfcf)
-
     dcf_weighted = sum(v["fair_value_per_share"] * v["weight"] for v in scenarios.values())
     fair_value = dcf_weight * dcf_weighted + multiple_weight * multiple["fair_value_per_share"]
 
@@ -974,14 +931,8 @@ def build_final_view(metrics: CompanyMetrics, mode: str, manual: Dict) -> Dict:
         "quality_label": quality_text,
         "confidence": confidence,
         "reverse_dcf_implied_growth": reverse_growth,
-        "dcf_weight": dcf_weight,
-        "multiple_weight": multiple_weight,
     }
 
-
-# =========================
-# UI
-# =========================
 
 lang_choice = st.sidebar.selectbox("Language / Język", ["Polski", "English", "PL + EN"], index=2)
 mode = "pl" if lang_choice == "Polski" else "en" if lang_choice == "English" else "bi"
@@ -999,28 +950,22 @@ with st.sidebar:
     base_wacc = st.slider("Base WACC", 0.07, 0.16, 0.10, 0.005, disabled=use_auto)
     bear_wacc = st.slider("Bear WACC", 0.07, 0.18, 0.115, 0.005, disabled=use_auto)
     bull_wacc = st.slider("Bull WACC", 0.06, 0.16, 0.09, 0.005, disabled=use_auto)
-
     base_tg = st.slider("Base terminal growth", 0.01, 0.05, 0.03, 0.005, disabled=use_auto)
     bear_tg = st.slider("Bear terminal growth", 0.01, 0.05, 0.02, 0.005, disabled=use_auto)
     bull_tg = st.slider("Bull terminal growth", 0.01, 0.05, 0.035, 0.005, disabled=use_auto)
-
     start_growth = st.slider("Start growth", 0.00, 0.40, 0.15, 0.01, disabled=use_auto)
     end_growth = st.slider("End growth (year 5)", 0.00, 0.15, 0.05, 0.01, disabled=use_auto)
     bear_growth_delta = st.slider("Bear growth delta", 0.00, 0.10, 0.04, 0.01, disabled=use_auto)
     bull_growth_delta = st.slider("Bull growth delta", 0.00, 0.10, 0.04, 0.01, disabled=use_auto)
-
     start_margin = st.slider("Start FCF margin", 0.00, 0.35, 0.12, 0.01, disabled=use_auto)
     bear_margin = st.slider("Bear target FCF margin", 0.05, 0.35, 0.10, 0.01, disabled=use_auto)
     base_margin = st.slider("Base target FCF margin", 0.05, 0.40, 0.16, 0.01, disabled=use_auto)
     bull_margin = st.slider("Bull target FCF margin", 0.05, 0.45, 0.20, 0.01, disabled=use_auto)
-
     bear_weight = st.slider("Bear scenario weight", 0.0, 1.0, 0.25, 0.05, disabled=use_auto)
     base_weight = st.slider("Base scenario weight", 0.0, 1.0, 0.50, 0.05, disabled=use_auto)
     bull_weight = st.slider("Bull scenario weight", 0.0, 1.0, 0.25, 0.05, disabled=use_auto)
-
     dcf_weight = st.slider("DCF weight", 0.0, 1.0, 0.70, 0.05, disabled=use_auto)
     multiple_weight = st.slider("Multiple weight", 0.0, 1.0, 0.30, 0.05, disabled=use_auto)
-
     manual_pfcf = st.slider("Manual P/FCF multiple", 8, 40, 24, 1, disabled=use_auto)
 
 manual = {
@@ -1050,11 +995,11 @@ manual = {
 if st.button(tr(mode, "button"), type="primary"):
     try:
         metrics = get_company_metrics(query)
-
         active_mode = "pl" if mode == "bi" else mode
 
         if pd.isna(metrics.price) or metrics.price <= 0:
             st.error("Nie udało się pobrać ceny akcji / Could not retrieve stock price.")
+            st.caption("Sprawdź `requirements.txt` i upewnij się, że yfinance jest aktualne.")
             st.stop()
 
         if pd.isna(metrics.shares_outstanding) or metrics.shares_outstanding <= 0:
@@ -1065,12 +1010,6 @@ if st.button(tr(mode, "button"), type="primary"):
             st.error(tr(active_mode, "revenue_error"))
             st.caption(tr(active_mode, "error_hint"))
             st.stop()
-
-        if pd.isna(metrics.free_cash_flow_ttm) or metrics.free_cash_flow_ttm <= 0:
-            st.warning(
-                "Brak dodatniego FCF w danych. Wycena końcowa może być ograniczona lub mniej wiarygodna. / "
-                "Positive FCF not available. Final valuation may be limited or less reliable."
-            )
 
         result = build_final_view(metrics, active_mode, manual)
         commentary = build_commentary(metrics, result, mode if mode != "bi" else "bi")
@@ -1183,16 +1122,8 @@ if st.button(tr(mode, "button"), type="primary"):
         st.dataframe(sensitivity_df, use_container_width=True, hide_index=True)
 
         st.subheader(tr(mode, "check_next"))
-        if mode == "pl":
-            for item in TEXT["pl"]["check_items"]:
-                st.markdown(f"- {item}")
-        elif mode == "en":
-            for item in TEXT["en"]["check_items"]:
-                st.markdown(f"- {item}")
-        else:
-            for pl_item, en_item in zip(TEXT["pl"]["check_items"], TEXT["en"]["check_items"]):
-                st.markdown(f"- **PL:** {pl_item}")
-                st.markdown(f"  **EN:** {en_item}")
+        for item in TEXT["pl"]["check_items"]:
+            st.markdown(f"- {item}")
 
         st.info(tr(mode, "warning"))
 
