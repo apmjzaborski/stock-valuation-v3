@@ -1,12 +1,13 @@
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
 
-st.set_page_config(page_title="USA Stock Valuation V3", layout="wide")
+st.set_page_config(page_title="USA Stock Valuation V3.1", layout="wide")
 
 
 # =========================
@@ -38,14 +39,6 @@ def format_pct(x):
     return f"{x * 100:.1f}%"
 
 
-def pick_first_available(d: Dict, keys: List[str], default=np.nan):
-    for k in keys:
-        v = d.get(k)
-        if v is not None:
-            return v
-    return default
-
-
 def latest_two_values(series: pd.Series) -> Tuple[float, float]:
     clean = series.dropna()
     if len(clean) == 0:
@@ -70,6 +63,35 @@ def find_series_by_keywords(df: pd.DataFrame, keyword_groups: List[List[str]]):
                 return df.loc[idx]
     return None
 
+
+def first_valid(*values, default=np.nan):
+    for v in values:
+        if v is None:
+            continue
+        if isinstance(v, (int, float, np.integer, np.floating)):
+            if not pd.isna(v):
+                return v
+        else:
+            try:
+                if not pd.isna(v):
+                    return v
+            except Exception:
+                return v
+    return default
+
+
+def first_nonempty(*values, default="n/d"):
+    for v in values:
+        if v is None:
+            continue
+        if str(v).strip() != "":
+            return v
+    return default
+
+
+# =========================
+# Price extraction
+# =========================
 
 def get_price_from_ticker(tk) -> float:
     try:
@@ -116,13 +138,121 @@ def get_price_from_ticker(tk) -> float:
 
 
 # =========================
+# FMP fallback
+# =========================
+
+def get_fmp_api_key():
+    try:
+        return st.secrets.get("FMP_API_KEY", "").strip()
+    except Exception:
+        return ""
+
+
+def fmp_get_json(path: str, params: Dict = None):
+    api_key = get_fmp_api_key()
+    if not api_key:
+        return None
+
+    url = f"https://financialmodelingprep.com/api/v3/{path}"
+    query = {"apikey": api_key}
+    if params:
+        query.update(params)
+
+    try:
+        r = requests.get(url, params=query, timeout=20)
+        if r.status_code != 200:
+            return None
+        return r.json()
+    except Exception:
+        return None
+
+
+def get_fmp_company_data(ticker: str) -> Dict:
+    data = {
+        "company_name": None,
+        "sector": None,
+        "industry": None,
+        "currency": None,
+        "price": np.nan,
+        "market_cap": np.nan,
+        "enterprise_value": np.nan,
+        "shares_outstanding": np.nan,
+        "beta": np.nan,
+        "revenue_ttm": np.nan,
+        "revenue_prev": np.nan,
+        "operating_income_ttm": np.nan,
+        "free_cash_flow_ttm": np.nan,
+        "net_income_ttm": np.nan,
+        "cash": np.nan,
+        "debt": np.nan,
+    }
+
+    profile = fmp_get_json(f"profile/{ticker}")
+    if isinstance(profile, list) and len(profile) > 0 and isinstance(profile[0], dict):
+        p = profile[0]
+        data["company_name"] = p.get("companyName")
+        data["sector"] = p.get("sector")
+        data["industry"] = p.get("industry")
+        data["currency"] = p.get("currency")
+        data["price"] = safe_float(p.get("price"))
+        data["market_cap"] = safe_float(p.get("mktCap"))
+        data["beta"] = safe_float(p.get("beta"))
+
+    enterprise_values = fmp_get_json(f"enterprise-values/{ticker}", {"limit": 1})
+    if isinstance(enterprise_values, list) and len(enterprise_values) > 0 and isinstance(enterprise_values[0], dict):
+        ev = enterprise_values[0]
+        data["enterprise_value"] = safe_float(ev.get("enterpriseValue"))
+        data["shares_outstanding"] = safe_float(ev.get("numberOfShares"))
+        data["market_cap"] = first_valid(data["market_cap"], safe_float(ev.get("marketCapitalization")))
+        data["price"] = first_valid(data["price"], safe_float(ev.get("stockPrice")))
+
+    income_stmt = fmp_get_json(f"income-statement/{ticker}", {"limit": 2})
+    if isinstance(income_stmt, list) and len(income_stmt) > 0 and isinstance(income_stmt[0], dict):
+        latest = income_stmt[0]
+        data["revenue_ttm"] = safe_float(latest.get("revenue"))
+        data["operating_income_ttm"] = safe_float(latest.get("operatingIncome"))
+        data["net_income_ttm"] = safe_float(latest.get("netIncome"))
+
+        if len(income_stmt) > 1 and isinstance(income_stmt[1], dict):
+            prev = income_stmt[1]
+            data["revenue_prev"] = safe_float(prev.get("revenue"))
+
+    cashflow = fmp_get_json(f"cash-flow-statement/{ticker}", {"limit": 1})
+    if isinstance(cashflow, list) and len(cashflow) > 0 and isinstance(cashflow[0], dict):
+        cf = cashflow[0]
+        data["free_cash_flow_ttm"] = safe_float(cf.get("freeCashFlow"))
+
+    balance_sheet = fmp_get_json(f"balance-sheet-statement/{ticker}", {"limit": 1})
+    if isinstance(balance_sheet, list) and len(balance_sheet) > 0 and isinstance(balance_sheet[0], dict):
+        bs = balance_sheet[0]
+        data["cash"] = first_valid(
+            safe_float(bs.get("cashAndCashEquivalents")),
+            safe_float(bs.get("cashAndShortTermInvestments")),
+            safe_float(bs.get("cashAndCashEquivalentsAtCarryingValue")),
+        )
+        data["debt"] = first_valid(
+            safe_float(bs.get("totalDebt")),
+            safe_float(bs.get("shortTermDebt")),
+        )
+
+    quote = fmp_get_json(f"quote/{ticker}")
+    if isinstance(quote, list) and len(quote) > 0 and isinstance(quote[0], dict):
+        q = quote[0]
+        data["price"] = first_valid(data["price"], safe_float(q.get("price")))
+        data["market_cap"] = first_valid(data["market_cap"], safe_float(q.get("marketCap")))
+        data["shares_outstanding"] = first_valid(data["shares_outstanding"], safe_float(q.get("sharesOutstanding")))
+
+    return data
+
+
+# =========================
 # Bilingual text layer
 # =========================
 
 TEXT = {
     "pl": {
-        "title": "Wycena spółek USA — V3",
-        "caption": "Dwujęzyczne MVP: DCF + P/FCF + reverse DCF + ręczne założenia + tabela wrażliwości",
+        "title": "Wycena spółek USA — V3.1",
+        "caption": "DCF + P/FCF + reverse DCF + automatyczny fallback źródeł danych",
         "input_label": "Wpisz ticker albo nazwę spółki",
         "button": "Policz wycenę",
         "sidebar_title": "Ustawienia modelu",
@@ -169,11 +299,13 @@ TEXT = {
         ],
         "impossible_99": "Nie da się uzyskać 99% pewności. Najbliżej temu podejdziesz, jeśli oprócz wyceny sprawdzisz wyniki, guidance, przewagi konkurencyjne, zadłużenie, rozwodnienie i ryzyka branżowe.",
         "error_hint": "Spróbuj wpisać ticker, np. NVDA, MSFT, META, GOOGL, AMZN, CRDO.",
-        "revenue_error": "Nie udało się pobrać przychodów dla tej spółki z yfinance. Aplikacja działa, ale źródło danych dla tego waloru jest niekompletne lub ma inny układ pól.",
+        "revenue_error": "Nie udało się pobrać przychodów ani z głównego, ani z zapasowego źródła danych.",
+        "missing_shares_error": "Nie udało się pobrać liczby akcji ani z głównego, ani z zapasowego źródła danych.",
+        "data_source_note": "Aplikacja najpierw próbuje pobrać dane z Yahoo Finance, a brakujące pola uzupełnia z Financial Modeling Prep.",
     },
     "en": {
-        "title": "US Stock Valuation — V3",
-        "caption": "Bilingual MVP: DCF + P/FCF + reverse DCF + manual assumptions + sensitivity table",
+        "title": "US Stock Valuation — V3.1",
+        "caption": "DCF + P/FCF + reverse DCF + automatic multi-source fallback",
         "input_label": "Enter ticker or company name",
         "button": "Run valuation",
         "sidebar_title": "Model settings",
@@ -220,7 +352,9 @@ TEXT = {
         ],
         "impossible_99": "You cannot get 99% certainty in stocks. The closest you can get is combining valuation with checks on results, guidance, competitive advantages, debt, dilution, and industry risks.",
         "error_hint": "Try entering a ticker, for example NVDA, MSFT, META, GOOGL, AMZN, CRDO.",
-        "revenue_error": "Could not retrieve revenue for this company from yfinance. The app is working, but the data source for this stock is incomplete or uses a different field layout.",
+        "revenue_error": "Could not retrieve revenue from either the primary or fallback data source.",
+        "missing_shares_error": "Could not retrieve shares outstanding from either the primary or fallback data source.",
+        "data_source_note": "The app first tries Yahoo Finance and then fills missing fields from Financial Modeling Prep.",
     }
 }
 
@@ -308,31 +442,18 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
     except Exception:
         balance = pd.DataFrame()
 
-    missing_points = 0
-
+    # ===== Yahoo first =====
     company_name = info.get("longName") or fallback_name or ticker
-    sector = info.get("sector", "n/d")
-    industry = info.get("industry", "n/d")
+    sector = info.get("sector")
+    industry = info.get("industry")
     currency = info.get("currency", "USD")
 
     price = get_price_from_ticker(tk)
     market_cap = safe_float(info.get("marketCap"))
     enterprise_value = safe_float(info.get("enterpriseValue"))
     shares_outstanding = safe_float(info.get("sharesOutstanding"))
-
-    if pd.isna(shares_outstanding) or shares_outstanding <= 0:
-        if not pd.isna(market_cap) and market_cap > 0 and not pd.isna(price) and price > 0:
-            shares_outstanding = market_cap / price
-
     beta = safe_float(info.get("beta"), 1.10)
     trailing_pe = safe_float(info.get("trailingPE"))
-
-    if pd.isna(price):
-        missing_points += 1
-    if pd.isna(market_cap):
-        missing_points += 1
-    if pd.isna(shares_outstanding) or shares_outstanding <= 0:
-        missing_points += 1
 
     revenue_ttm = np.nan
     revenue_prev = np.nan
@@ -366,25 +487,17 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
             revenue_ttm, revenue_prev = latest_two_values(revenue_series)
         else:
             revenue_ttm = safe_float(info.get("totalRevenue"))
-            revenue_prev = np.nan
-            if pd.isna(revenue_ttm):
-                missing_points += 1
 
         if op_income_series is not None:
             operating_income_ttm, _ = latest_two_values(op_income_series)
-        else:
-            missing_points += 1
 
         if net_income_series is not None:
             net_income_ttm, _ = latest_two_values(net_income_series)
         else:
             net_income_ttm = safe_float(info.get("netIncomeToCommon"))
-            if pd.isna(net_income_ttm):
-                missing_points += 1
     else:
         revenue_ttm = safe_float(info.get("totalRevenue"))
         net_income_ttm = safe_float(info.get("netIncomeToCommon"))
-        missing_points += 2
 
     if cashflow is not None and not cashflow.empty:
         fcf_series = find_series_by_keywords(cashflow, [
@@ -409,16 +522,10 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
             capex_latest, _ = latest_two_values(capex_series)
             if not pd.isna(ocf_latest) and not pd.isna(capex_latest):
                 free_cash_flow_ttm = ocf_latest - abs(capex_latest)
-            else:
-                missing_points += 1
         else:
             free_cash_flow_ttm = safe_float(info.get("freeCashflow"))
-            if pd.isna(free_cash_flow_ttm):
-                missing_points += 1
     else:
         free_cash_flow_ttm = safe_float(info.get("freeCashflow"))
-        if pd.isna(free_cash_flow_ttm):
-            missing_points += 1
 
     if balance is not None and not balance.empty:
         cash_series = find_series_by_keywords(balance, [
@@ -437,21 +544,58 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
             cash, _ = latest_two_values(cash_series)
         else:
             cash = safe_float(info.get("totalCash"))
-            if pd.isna(cash):
-                missing_points += 1
 
         if debt_series is not None:
             debt, _ = latest_two_values(debt_series)
         else:
             debt = safe_float(info.get("totalDebt"))
-            if pd.isna(debt):
-                missing_points += 1
     else:
         cash = safe_float(info.get("totalCash"))
         debt = safe_float(info.get("totalDebt"))
-        if pd.isna(cash):
-            missing_points += 1
-        if pd.isna(debt):
+
+    # ===== Fallback to FMP only if needed =====
+    critical_missing = any([
+        pd.isna(price) or price <= 0,
+        pd.isna(market_cap) or market_cap <= 0,
+        pd.isna(shares_outstanding) or shares_outstanding <= 0,
+        pd.isna(revenue_ttm) or revenue_ttm <= 0,
+        pd.isna(free_cash_flow_ttm),
+        pd.isna(cash),
+        pd.isna(debt),
+    ])
+
+    fmp = {}
+    if critical_missing:
+        fmp = get_fmp_company_data(ticker)
+
+        company_name = first_nonempty(company_name, fmp.get("company_name"), default=ticker)
+        sector = first_nonempty(sector, fmp.get("sector"), default="n/d")
+        industry = first_nonempty(industry, fmp.get("industry"), default="n/d")
+        currency = first_nonempty(currency, fmp.get("currency"), default="USD")
+
+        price = first_valid(price, fmp.get("price"))
+        market_cap = first_valid(market_cap, fmp.get("market_cap"))
+        enterprise_value = first_valid(enterprise_value, fmp.get("enterprise_value"))
+        shares_outstanding = first_valid(shares_outstanding, fmp.get("shares_outstanding"))
+        beta = first_valid(beta, fmp.get("beta"), 1.10)
+
+        revenue_ttm = first_valid(revenue_ttm, fmp.get("revenue_ttm"))
+        revenue_prev = first_valid(revenue_prev, fmp.get("revenue_prev"))
+        operating_income_ttm = first_valid(operating_income_ttm, fmp.get("operating_income_ttm"))
+        free_cash_flow_ttm = first_valid(free_cash_flow_ttm, fmp.get("free_cash_flow_ttm"))
+        net_income_ttm = first_valid(net_income_ttm, fmp.get("net_income_ttm"))
+        cash = first_valid(cash, fmp.get("cash"))
+        debt = first_valid(debt, fmp.get("debt"))
+
+    # ===== Final fallback for shares =====
+    if pd.isna(shares_outstanding) or shares_outstanding <= 0:
+        if not pd.isna(market_cap) and market_cap > 0 and not pd.isna(price) and price > 0:
+            shares_outstanding = market_cap / price
+
+    # ===== Quality / missing points =====
+    missing_points = 0
+    for x in [price, market_cap, shares_outstanding, revenue_ttm, free_cash_flow_ttm, cash, debt]:
+        if pd.isna(x):
             missing_points += 1
 
     net_debt = debt - cash if not pd.isna(debt) and not pd.isna(cash) else np.nan
@@ -479,9 +623,9 @@ def get_company_metrics(user_input: str) -> CompanyMetrics:
     return CompanyMetrics(
         ticker=ticker,
         company_name=company_name,
-        sector=sector,
-        industry=industry,
-        currency=currency,
+        sector=sector if sector else "n/d",
+        industry=industry if industry else "n/d",
+        currency=currency if currency else "USD",
         price=price,
         market_cap=market_cap,
         enterprise_value=enterprise_value,
@@ -962,7 +1106,7 @@ def build_final_view(metrics: CompanyMetrics, mode: str, manual: Dict) -> Dict:
         }
         total_weight = sum(v["weight"] for v in scenarios_input.values())
         for k in scenarios_input:
-            scenarios_input[k]["weight"] = scenarios_input[k]["weight"] / total_weight if total_weight > 0 else 1/3
+            scenarios_input[k]["weight"] = scenarios_input[k]["weight"] / total_weight if total_weight > 0 else 1 / 3
 
         dcf_weight = manual["dcf_weight"]
         multiple_weight = manual["multiple_weight"]
@@ -1019,6 +1163,7 @@ mode = "pl" if lang_choice == "Polski" else "en" if lang_choice == "English" els
 
 st.title(tr(mode, "title"))
 st.caption(tr(mode, "caption"))
+st.info(tr(mode, "data_source_note"))
 
 query = st.text_input(tr(mode, "input_label"), value="NVDA")
 
@@ -1084,20 +1229,18 @@ if st.button(tr(mode, "button"), type="primary"):
         active_mode = "pl" if mode == "bi" else mode
 
         if pd.isna(metrics.price) or metrics.price <= 0:
-            st.error("Nie udało się pobrać ceny akcji / Could not retrieve stock price.")
-            st.caption("Sprawdź `requirements.txt` i upewnij się, że yfinance jest aktualne.")
+            st.error("Nie udało się pobrać ceny akcji z żadnego źródła / Could not retrieve stock price from any source.")
+            st.caption(tr(active_mode, "error_hint"))
             st.stop()
 
         if pd.isna(metrics.shares_outstanding) or metrics.shares_outstanding <= 0:
-            st.error(
-                "Nie udało się pobrać liczby akcji z yfinance ani wyliczyć jej z market cap. "
-                "Spróbuj innej spółki albo sprawdź, czy źródło danych zwraca market cap."
-            )
+            st.error(tr(active_mode, "missing_shares_error"))
+            st.caption("Sprawdź, czy w Streamlit Secrets został dodany `FMP_API_KEY`.")
             st.stop()
 
         if pd.isna(metrics.revenue_ttm) or metrics.revenue_ttm <= 0:
             st.error(tr(active_mode, "revenue_error"))
-            st.caption(tr(active_mode, "error_hint"))
+            st.caption("Sprawdź, czy w Streamlit Secrets został dodany `FMP_API_KEY`.")
             st.stop()
 
         if pd.isna(metrics.free_cash_flow_ttm) or metrics.free_cash_flow_ttm <= 0:
